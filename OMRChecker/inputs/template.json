@@ -1,0 +1,37 @@
+{
+  "pageDimensions": [
+    1122,
+    1600
+  ],
+  "bubbleDimensions": [
+    48,
+    50
+  ],
+  "fieldBlocks": {
+    "q01block": {
+      "origin": [
+        100,
+        175
+      ],
+      "bubblesGap": 55,
+      "labelsGap": 67,
+      "fieldLabels": [
+        "q1..10"
+      ],
+      "fieldType": "QTYPE_MCQ4"
+    },
+    "q02block": {
+      "origin": [
+        100,
+        845
+      ],
+      "bubblesGap": 58,
+      "labelsGap": 70,
+      "fieldLabels": [
+        "q11..20"
+      ],
+      "fieldType": "QTYPE_MCQ4"
+    }
+  }
+  
+}
