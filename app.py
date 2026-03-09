@@ -1,7 +1,9 @@
 import sys
+import platform
 import easyocr
 from pdf2image import convert_from_path, convert_from_bytes
 from flask import Flask, request, jsonify
+from flask_cors import CORS
 from dataclasses import dataclass
 from typing import List, Tuple, Optional, Dict, Any
 from collections import defaultdict
@@ -9,7 +11,6 @@ import numpy as np
 import cv2
 import pytesseract
 from PIL import Image
-import easyocr
 import os
 import tempfile
 import difflib
@@ -29,13 +30,42 @@ import uuid
 from datetime import datetime
 from supabase import create_client, Client
 
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+_tesseract_cmd = os.getenv("TESSERACT_CMD")
+if _tesseract_cmd:
+    pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
+elif platform.system() == "Windows":
+    pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+
+def _get_poppler_path():
+    env_path = os.getenv("POPPLER_PATH")
+    if env_path:
+        return env_path
+    if platform.system() == "Windows":
+        # Check common install locations
+        candidates = [
+            r'C:\Program Files\poppler\Library\bin',
+            r'C:\Program Files\poppler\poppler-24.08.0\Library\bin',
+        ]
+        # Also scan for any versioned poppler directory
+        poppler_base = r'C:\Program Files\poppler'
+        if os.path.isdir(poppler_base):
+            for entry in os.listdir(poppler_base):
+                candidate = os.path.join(poppler_base, entry, 'Library', 'bin')
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        for path in candidates:
+            if os.path.isdir(path):
+                return path
+    return None
+
 
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 genai.configure(api_key=GEMINI_API_KEY)
 
 app = Flask(__name__)
+CORS(app)
 reader = easyocr.Reader(['en'])
 
 # Global variables to store processing results
@@ -748,198 +778,6 @@ class CorrectedOMRReader:
         print(f"Questions detected: {len(self.answers)}")
         print(f"Answered: {answered}")
         print(f"Unanswered: {len(self.answers) - answered}")
-        """Detect all bubbles using Hough Circle Transform"""
-        # Use edge detection for better circle detection
-        edges = cv2.Canny(self.gray, 50, 150)
-        
-        # Detect circles using HoughCircles
-        circles = cv2.HoughCircles(
-            self.gray,
-            cv2.HOUGH_GRADIENT,
-            dp=1.2,
-            minDist=25,  # Minimum distance between circles
-            param1=50,
-            param2=30,
-            minRadius=12,
-            maxRadius=20
-        )
-        
-        if circles is not None:
-            circles = np.round(circles[0, :]).astype("int")
-            return circles
-        return []
-    
-    def find_contour_bubbles(self):
-        """Alternative method using contours to find bubbles"""
-        contours, _ = cv2.findContours(
-            self.thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        
-        bubble_contours = []
-        for contour in contours:
-            # Get the bounding rectangle
-            x, y, w, h = cv2.boundingRect(contour)
-            
-            # Calculate aspect ratio and area
-            aspect_ratio = w / float(h) if h != 0 else 0
-            area = cv2.contourArea(contour)
-            
-            # Filter for circular shapes (bubbles)
-            if 0.8 <= aspect_ratio <= 1.2 and 200 <= area <= 800:
-                # Get the center and radius of the minimum enclosing circle
-                (cx, cy), radius = cv2.minEnclosingCircle(contour)
-                
-                # Check circularity
-                perimeter = cv2.arcLength(contour, True)
-                if perimeter > 0:
-                    circularity = 4 * np.pi * area / (perimeter * perimeter)
-                    if circularity > 0.7:  # Reasonably circular
-                        bubble_contours.append((int(cx), int(cy), int(radius)))
-        
-        return bubble_contours
-    
-    def organize_bubbles_into_grid(self, bubbles):
-        """Organize detected bubbles into a grid structure"""
-        if not bubbles:
-            return []
-            
-        # Sort bubbles by y-coordinate (top to bottom) then x-coordinate (left to right)
-        bubbles = sorted(bubbles, key=lambda b: (b[1], b[0]))
-        
-        # Group bubbles by rows (similar y-coordinates)
-        rows = []
-        current_row = []
-        y_threshold = 30  # Increased threshold for grouping by y-coordinate
-        
-        for bubble in bubbles:
-            if not current_row:
-                current_row.append(bubble)
-            else:
-                if abs(bubble[1] - current_row[-1][1]) < y_threshold:
-                    current_row.append(bubble)
-                else:
-                    # Only add rows with at least 4 bubbles (minimum for one question)
-                    if len(current_row) >= 4:
-                        rows.append(sorted(current_row, key=lambda b: b[0]))
-                    current_row = [bubble]
-        
-        if current_row and len(current_row) >= 4:
-            rows.append(sorted(current_row, key=lambda b: b[0]))
-        
-        return rows
-    
-    def map_bubbles_to_questions(self, bubble_grid):
-        """Map the organized bubbles to question numbers and options with corrected mapping"""
-        mapped_bubbles = []
-        options = ['A', 'B', 'C', 'D']
-        
-        # Improved layout mapping for better accuracy
-        # The sheet appears to have 3 columns with questions 1-20, 21-40, 41-50
-        
-        for row_idx, row in enumerate(bubble_grid):
-            # Group bubbles in each row by columns (4 bubbles per question)
-            questions_in_row = []
-            for i in range(0, len(row), 4):
-                if i + 3 < len(row):
-                    questions_in_row.append(row[i:i+4])
-            
-            # Determine question numbers based on position
-            for col_idx, question_bubbles in enumerate(questions_in_row):
-                # Calculate question number based on row and column
-                if col_idx == 0:  # First column (1-20)
-                    question_num = row_idx + 1
-                elif col_idx == 1:  # Second column (21-40)
-                    question_num = row_idx + 21
-                else:  # Third column (41-50)
-                    question_num = row_idx + 41
-                
-                # Only process if question number is within expected range (1-50)
-                if 1 <= question_num <= 50:
-                    # Create BubbleLocation objects for each option
-                    for opt_idx, bubble in enumerate(question_bubbles):
-                        if opt_idx < len(options):
-                            bubble_loc = BubbleLocation(
-                                question_num=question_num,
-                                option=options[opt_idx],
-                                center=(bubble[0], bubble[1]),
-                                radius=bubble[2] if len(bubble) > 2 else 15
-                            )
-                            mapped_bubbles.append(bubble_loc)
-        
-        return mapped_bubbles
-    
-    def check_if_filled(self, bubble: BubbleLocation, threshold: float = 0.3):
-        """Check if a bubble is filled based on pixel intensity"""
-        # Create a mask for the bubble
-        mask = np.zeros(self.thresh.shape, dtype=np.uint8)
-        cv2.circle(mask, bubble.center, bubble.radius - 2, 255, -1)
-        
-        # Calculate the percentage of dark pixels within the bubble
-        roi = cv2.bitwise_and(self.thresh, self.thresh, mask=mask)
-        total_pixels = cv2.countNonZero(mask)
-        filled_pixels = cv2.countNonZero(roi)
-        
-        fill_ratio = filled_pixels / total_pixels if total_pixels > 0 else 0
-        bubble.fill_ratio = fill_ratio
-        bubble.filled = fill_ratio > threshold
-        
-        return bubble.filled
-    
-    def extract_answers(self):
-        """Extract the final answers for each question"""
-        # Group bubbles by question number
-        questions = defaultdict(list)
-        for bubble in self.bubbles:
-            questions[bubble.question_num].append(bubble)
-        
-        # Determine the answer for each question
-        answers = {}
-        for q_num in range(1, 51):  # Ensure we check all 50 questions
-            if q_num in questions:
-                q_bubbles = questions[q_num]
-                filled_bubbles = [b for b in q_bubbles if b.filled]
-                
-                if not filled_bubbles:
-                    answers[q_num] = None  # No answer marked
-                elif len(filled_bubbles) == 1:
-                    answers[q_num] = filled_bubbles[0].option
-                else:
-                    # Multiple bubbles filled - choose the one with highest fill ratio
-                    filled_bubbles.sort(key=lambda b: b.fill_ratio, reverse=True)
-                    answers[q_num] = filled_bubbles[0].option
-            else:
-                answers[q_num] = None  # Question not found
-        
-        return answers
-    
-    def process(self):
-        """Main processing pipeline"""
-        # Step 1: Preprocess the image
-        self.preprocess_image()
-        
-        # Step 2: Detect bubbles using contours (more reliable for this type of image)
-        bubble_coords = self.find_contour_bubbles()
-        
-        # If contour method doesn't find enough bubbles, try Hough circles
-        if len(bubble_coords) < 100:  # Expecting ~200 bubbles (50 questions × 4 options)
-            circles = self.detect_bubbles()
-            if len(circles) > len(bubble_coords):
-                bubble_coords = [(c[0], c[1], c[2]) for c in circles]
-        
-        # Step 3: Organize bubbles into grid
-        bubble_grid = self.organize_bubbles_into_grid(bubble_coords)
-        
-        # Step 4: Map bubbles to questions
-        self.bubbles = self.map_bubbles_to_questions(bubble_grid)
-        
-        # Step 5: Check which bubbles are filled
-        for bubble in self.bubbles:
-            self.check_if_filled(bubble)
-        
-        # Step 6: Extract final answers
-        self.answers = self.extract_answers()
-        
-        return self.answers
 
 
 
@@ -1140,7 +978,7 @@ def process_question_paper():
             question_paper.path = question_paper_path
             
             # For PDF processing
-            images_from_pdf = convert_from_path(question_paper_path, poppler_path=r'C:\Program Files\poppler\Library\bin')
+            images_from_pdf = convert_from_path(question_paper_path, poppler_path=_get_poppler_path())
             
             all_text = ""
             for page_image in images_from_pdf:
@@ -1235,7 +1073,7 @@ def gemini_evaluate_answer_sheet_with_roll(question_paper_path, student_answer_p
         # Handle PDF vs Image for question paper
         if question_paper_path.lower().endswith('.pdf'):
             # Convert PDF to images
-            pdf_images = convert_from_path(question_paper_path, poppler_path=r'C:\Program Files\poppler\Library\bin')
+            pdf_images = convert_from_path(question_paper_path, poppler_path=_get_poppler_path())
             question_paper_img = pdf_images[0]  # Use first page
         else:
             question_paper_img = Image.open(question_paper_path)
@@ -1457,8 +1295,11 @@ def evaluate_answers():
     finally:
         # Clean up temporary student answer files
         for path in student_answer_paths:
-            if os.path.exists(path):
-                os.unlink(path)
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except PermissionError:
+                pass  # File still locked on Windows; OS will clean up temp dir
 
 # Get Evaluation
 @app.route('/get_evaluation_result/<unique_key>', methods=['GET'])
@@ -1575,12 +1416,12 @@ def omr_gemini_process(error_questions, correct_answers, image_file):
             print(f"Failed to parse JSON response: {e}")
             print(f"Raw response: {result_text}")
             # Fallback - extract roll number using OCR and create default "Error" results
-            roll_number = extract_roll_number("OMRChecker\inputs\OMRImage.jpg")
+            roll_number = extract_roll_number(os.path.join("OMRChecker", "inputs", "OMRImage.jpg"))
             return roll_number, [{"question_number": i+1, "status": "Error"} for i in range(len(correct_answers))]
 
     except Exception as e:
         print(f"Error in OMR Gemini processing: {str(e)}")
-        return {"error": str(e)}
+        return "Unknown", [{"question_number": q, "status": "Error"} for q in error_questions]
 
 @app.route('/evaluate_omr', methods=['POST'])
 def evaluate_omr():
@@ -1711,9 +1552,13 @@ def evaluate_omr():
                 'students_evaluated': student_datas
         }
             
-            # Store results in Supabase
-        supabase_handler = SupabaseHandler()
-        unique_key = supabase_handler.store_evaluation_result(teacher_email, formatted_evaluation_data, exam_name)
+            # Store results in Supabase (optional — skip if credentials not configured)
+        unique_key = None
+        try:
+            supabase_handler = SupabaseHandler()
+            unique_key = supabase_handler.store_evaluation_result(teacher_email, formatted_evaluation_data, exam_name)
+        except Exception as supa_err:
+            print(f"Supabase storage skipped: {supa_err}")
 
         # Prepare answer key info
         answer_key_info = {
@@ -2002,34 +1847,32 @@ def process_omr_enhanced():
             for idx, file in enumerate(files):
                 if file.filename == '':
                     continue
-                
+
                 print(f"===================================== Processing file {file.filename} =====================================")
-                filename, extension = file.filename.split('.')
-                filename = "OMRChecker\inputs\OMRImage." + extension
+                name, extension = os.path.splitext(file.filename)
+                filename = os.path.join("OMRChecker", "inputs", "OMRImage" + extension)
                 file.save(filename)
                 OMR_IMAGES.append(Image.open(filename))
 
-                result = subprocess.run(["python", 'OMRChecker\main.py', '--inputDir=OMRChecker\inputs'])
-                
+                result = subprocess.run([sys.executable, os.path.join('OMRChecker', 'main.py'), '--inputDir=' + os.path.join('OMRChecker', 'inputs')])
+
                 print("OMR Finished Processing Successfully")
-                folder = "outputs\Results"
+                folder = os.path.join("outputs", "Results")
                 csv_files = [f for f in os.listdir(folder) if f.endswith(".csv")]
                 print("CSV FILES:", csv_files)
-                result_file = f'{folder}\{csv_files[0]}'
+                result_file = os.path.join(folder, csv_files[0])
                 print("Found Result File", result_file)
                 df = pd.read_csv(result_file)
 
                 # Convert to JSON
                 data_json = df.to_json(orient="records")
                 parsed_json = json.loads(data_json)
-                
-                # Print nicely
-                results = json.dumps(parsed_json, indent=4)
+
                 columns_dict = df.to_dict(orient="list")
 
                 print(columns_dict)
                 questions_only = {k.replace("q", ""): v[0] for k, v in columns_dict.items() if k.startswith("q")}
-                
+
                 last_processed_omr_results = questions_only
                 porcessed_omr_results.append(questions_only)
 
@@ -2037,61 +1880,14 @@ def process_omr_enhanced():
                     os.remove(result_file)
                     print(f"{result_file} deleted")
 
-            return results
+            return jsonify(parsed_json)
 
-                
-                
-
-            
-            return None
-                
-                # Store the image data as base64 for later use
-                # file.seek(0)  # Reset file pointer
-                # image_data = base64.b64encode(file.read()).decode('utf-8')
-                # file.seek(0)  # Reset again for processing
-                
-                # result = process_single_image(file)
-                # result['image_index'] = idx
-                # result['filename'] = file.filename
-                # result['image_data'] = image_data  # Store for Gemini processing
-                # results.append(result)
-        
-        # Check if JSON data with base64 images was sent
-        elif request.is_json:
-            data = request.get_json()
-            
-            if 'images' in data:
-                for idx, image_data in enumerate(data['images']):
-                    result = process_single_image(image_data)
-                    result['image_index'] = idx
-                    result['image_data'] = image_data  # Store the base64 data
-                    results.append(result)
-            else:
-                return jsonify({
-                    "success": False,
-                    "error": "No images found in JSON data",
-                    "results": []
-                }), 400
-        
         else:
             return jsonify({
                 "success": False,
-                "error": "No images provided. Use 'images' field for file uploads or JSON with base64 images.",
+                "error": "No images provided. Use 'images' field for file uploads.",
                 "results": []
             }), 400
-        
-        # Store results globally
-        last_processed_omr_results = results[0] if len(results) == 1 else results
-        
-        # Return results
-        if len(results) == 1:
-            return jsonify(results[0])
-        else:
-            return jsonify({
-                "success": True,
-                "count": len(results),
-                "results": results
-            })
             
     except Exception as e:
         return jsonify({
@@ -2299,44 +2095,45 @@ def process_omr_answer_key():
                 omr_key.path = answer_key_path
                 
                 # Convert PDF to images and extract text
+                all_text = ""
                 try:
                     print(f"\nProcessing PDF file: {answer_key_path}")
                     images_from_pdf = convert_from_path(
-                        answer_key_path, 
-                        poppler_path=r'C:\Program Files\poppler\Library\bin',
+                        answer_key_path,
+                        poppler_path=_get_poppler_path(),
                         dpi=300  # Increase DPI for better quality
                     )
                     print(f"Converted PDF to {len(images_from_pdf)} images")
-                    
-                    all_text = ""
+
                     for idx, page_image in enumerate(images_from_pdf):
                         print(f"\nProcessing page {idx + 1}")
-                        
+
                         # Preprocess the image for better OCR
                         # Convert to numpy array
                         img_np = np.array(page_image)
-                        
+
                         # Convert to grayscale
                         gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
-                        
+
                         # Apply thresholding to get black and white image
                         _, threshold = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                        
+
                         # Save processed image for debugging
                         debug_image_path = os.path.join(images_dir, f"debug_page_{idx + 1}.png")
                         cv2.imwrite(debug_image_path, threshold)
                         print(f"Saved processed image to {debug_image_path}")
-                        
+
                         # Configure Tesseract parameters for better accuracy
                         custom_config = r'--oem 3 --psm 6'
                         text = pytesseract.image_to_string(threshold, config=custom_config)
                         print(f"Extracted text length: {len(text)}")
                         all_text += text + "\n"
-                        
+
                     print("\nTotal extracted text length:", len(all_text))
-                    
+
                 except Exception as e:
                     print(f"Error during PDF processing: {str(e)}")
+                    raise
                 
                 # Debug the extracted text
                 print("\nDebugging PDF extraction:")
@@ -2438,4 +2235,8 @@ def process_omr_answer_key():
         }), 500
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    )

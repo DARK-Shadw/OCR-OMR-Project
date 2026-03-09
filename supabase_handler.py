@@ -10,6 +10,8 @@ class SupabaseHandler:
     def __init__(self):
         url: str = os.getenv("SUPABASE_URL")
         key: str = os.getenv("SUPABASE_ANON_KEY")
+        if not url or not key:
+            raise ValueError("SUPABASE_URL and SUPABASE_ANON_KEY must be set in environment variables")
         self.supabase: Client = create_client(url, key)
         
     def store_evaluation_result(self, teacher_email, evaluation_data):
